@@ -87,6 +87,7 @@ pub struct MenuBarUi<'a> {
     help_search: bool,
     icons: bool,
     compact: bool,
+    collapsed: bool,
 }
 
 /// Every input of the bar's view.
@@ -100,12 +101,13 @@ struct BarProps<'a> {
     label: Label,
     icons: bool,
     compact: bool,
+    collapsed: bool,
 }
 
 impl<'a> MenuBarUi<'a> {
     /// The bar for `bar`, already laid out ([`crate::layout`]), on the shell's platform ([`Target::of_shell`]).
     pub fn new(bar: &'a Tracked<MenuBar>) -> MenuBarUi<'a> {
-        MenuBarUi { bar, target: None, preferred: &[], keyboard: None, help_search: false, icons: true, compact: false }
+        MenuBarUi { bar, target: None, preferred: &[], keyboard: None, help_search: false, icons: true, compact: false, collapsed: false }
     }
 }
 
@@ -153,6 +155,11 @@ impl<'a> MenuBarUi<'a> {
         self
     }
 
+    /// Collapse all menus into a single "Menu" button instead of laying out individual titles across the bar (off by default).
+    pub fn collapsed(mut self, on: bool) -> MenuBarUi<'a> {
+        self.collapsed = on;
+        self
+    }
     /// Draws the bar and its open menu. Disabled rows never run. A chosen item is a fired command in the frame's
     /// output; [`Builtin::Quit`] and [`Builtin::Minimize`] act on
     /// the root window instead.
@@ -169,6 +176,7 @@ impl<'a> MenuBarUi<'a> {
             label: env.words::<BarWords>().label.clone(),
             icons: self.icons,
             compact: self.compact,
+            collapsed: self.collapsed,
         };
         MemoView::new("menu-bar", props, show_bar).show(ui).unwrap_or(MenuBarOutput { titles: Rect::NOTHING, natural: 0.0, opened: false })
     }
@@ -213,7 +221,7 @@ fn show_bar(props: &mut BarProps<'_>, ui: &mut Ui) -> MenuBarOutput {
     // Collecting the search's commands walks every row of every menu: the bar does it only while Help is open.
     let bar_model: &MenuBar = props.bar;
     let entries = move || entries_of(bar_model);
-    let mut bar = Bar::new(props.label.clone(), titles).keyboard(props.keyboard);
+    let mut bar = Bar::new(props.label.clone(), titles).collapsed(props.collapsed).keyboard(props.keyboard);
     if let Some(menu) = props.help {
         bar = bar.help(MenuHelp::new(menu, &entries));
     }

@@ -360,19 +360,34 @@ impl<'a> Menu<'a> {
         mnemonic: Option<char>,
         body: impl FnMut(&mut Ui, &mut BodyCx<'_>),
     ) -> MenuItemOutput {
+        Menu::submenu_row_open(ui, label, enabled, mnemonic, false, body)
+    }
+
+    /// [`submenu_row_lettered`](Menu::submenu_row_lettered) with `open_now` to open the submenu immediately in this pass.
+    pub(crate) fn submenu_row_open(
+        ui: &mut Ui,
+        label: impl Into<Label>,
+        enabled: bool,
+        mnemonic: Option<char>,
+        open_now: bool,
+        body: impl FnMut(&mut Ui, &mut BodyCx<'_>),
+    ) -> MenuItemOutput {
         let label = label.into();
-        let mut head = MenuItem::submenu(label.clone()).enabled(enabled);
+        let mut head = MenuItem::submenu(label.clone()).enabled(enabled).open_now(open_now);
         if let Some(letter) = mnemonic {
             head = head.mnemonic(letter);
         }
         let head = head.show(ui);
         let mut open = head.submenu_open;
         let show = |ui: &mut Ui| {
-            Menu::submenu(label, &head.response)
+            let mut sub = Menu::submenu(label, &head.response)
                 .id(head.response.id.with("submenu"))
                 .anchor(Anchor::Rect(head.frame))
-                .open(Bind::bound(&mut open))
-                .show(ui, body)
+                .open(Bind::bound(&mut open));
+            if open_now {
+                sub = sub.with_layer(|overlay| overlay.focus(FocusPolicy::MENU.initial(Initial::First)));
+            }
+            sub.show(ui, body)
         };
         let shown = if head.sibling_submenu_open() { with_env(ui, |env| env.motion = Some(MotionMode::Off), show) } else { show(ui) };
         // `MenuItem::update` does not run in a measuring run, so `open` is false there and would clear the level's

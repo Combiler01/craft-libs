@@ -304,6 +304,7 @@ pub struct MenuItem<'a> {
     withheld: bool,
     opens: bool,
     open: bool,
+    open_now: bool,
     active: bool,
     submenu_engaged: bool,
 }
@@ -334,6 +335,7 @@ impl<'a> MenuItem<'a> {
             withheld: false,
             opens: false,
             open: false,
+            open_now: false,
             active: false,
             submenu_engaged: false,
         }
@@ -355,6 +357,11 @@ impl<'a> MenuItem<'a> {
         let mut item = MenuItem::new(Label::Empty);
         item.command_ref = Some(command.clone());
         <MenuItem as Props>::command(item, command)
+    }
+
+    pub(crate) fn open_now(mut self, on: bool) -> Self {
+        self.open_now = on;
+        self
     }
 
     /// A row that opens a submenu, with an arrow at its end.
@@ -659,7 +666,7 @@ impl Component for MenuItem<'_> {
         self.withheld = first_key;
         let asked = enabled && (typed || (cx.activation().is_some() && !first_key));
         if self.submenu {
-            self.opens = asked || (enabled && forward) || (enabled && takes_over);
+            self.opens = asked || (enabled && forward) || (enabled && takes_over) || (enabled && self.open_now);
             if self.opens {
                 let replaces_sibling = level.sibling_submenu_open(cx.id);
                 if level.open_submenu(cx.id) {

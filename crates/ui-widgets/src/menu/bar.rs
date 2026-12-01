@@ -300,6 +300,8 @@ enum Open {
 struct BarState {
     /// Where the pointer last was over a title, so that only a moving pointer switches menus.
     hover: Option<Pos2>,
+    /// Title index whose submenu should open when the overflow/"Menu" popup opens.
+    pending_submenu: Option<usize>,
 }
 
 /// The help field's text, the passes the Help menu has been open, and whether the field has taken the key focus.
@@ -372,6 +374,9 @@ pub struct MenuBar<'a> {
     /// Whether the bar takes F10, Alt and Alt+letter. Off while a dialog or the shortcut recorder owns the keys.
     #[prop]
     keyboard: bool,
+    /// Collapse all menus into a single "Menu" button instead of laying out individual titles.
+    #[prop]
+    collapsed: bool,
     open: bool,
     /// The width of every title side by side, from this pass's measure or parts step.
     natural: f32,
@@ -382,7 +387,7 @@ pub struct MenuBar<'a> {
 impl<'a> MenuBar<'a> {
     /// A bar named `label` with one title per menu, in reading order.
     pub fn new(label: impl Into<Label>, titles: Vec<MenuTitle<'a>>) -> Self {
-        MenuBar { common: Common::new(), titles, help: None, keyboard: true, open: false, natural: 0.0, opened: false }.label(label)
+        MenuBar { common: Common::new(), titles, help: None, keyboard: true, collapsed: false, open: false, natural: 0.0, opened: false }.label(label)
     }
 
     fn in_window(env: &EnvView<'_>) -> bool {
@@ -415,7 +420,7 @@ impl<'a> MenuBar<'a> {
         let texts = self.texts(&cx.env);
         let gap = Self::gap(cx);
         let sizes: Vec<Vec2> = texts.iter().map(|(text, _)| cx.face(Self::face(text, false, None))).collect();
-        let more = cx.face(Self::face(&Self::more_text(&cx.env.words::<MenuWords>(), 1), false, None));
+        let more = cx.face(Self::face(&Self::more_text(&cx.env.words::<MenuWords>(), usize::from(!self.collapsed)), false, None));
         let height = sizes.iter().map(|size| size.y).fold(more.y, f32::max);
         (sizes.iter().map(|size| size.x + gap).collect(), height, more.x + gap)
     }
@@ -498,6 +503,59 @@ impl<'a> MenuBar<'a> {
     }
 }
 
+/// Renders the Help menu's search field and matching command rows above its body.
+fn show_help_search(ui: &mut Ui, env: &EnvView<'_>, drives: egui::Id, entries: &[HelpEntry], words: &MenuWords, separator: &str, query: &mut Query) {
+    let field = Stack::new()
+        .pad(Pad::Regular)
+        .fill_width()
+        .show(ui, |ui, _| {
+            TextField::search(words.bar_search.as_str().to_owned(), Bind::bound(&mut query.0))
+                .placeholder(words.bar_search.as_str().to_owned())
+                .drives(drives)
+                .show(ui)
+                .response
+        })
+        .inner;
+    if let Some(field) = field {
+        if field.has_focus() {
+            query.2 = true;
+        } else if !query.2 && query.1 > 0 {
+            focus::request(ui.ctx(), FocusTarget::Id(field.id));
+        }
+    }
+    query.1 = query.1.saturating_add(1);
+    let mut seen: Vec<&CommandRef> = Vec::new();
+    let listed: Vec<&HelpEntry> = if query.0.trim().is_empty() {
+        Vec::new()
+    } else {
+        let synonyms = Synonyms::of(&env.words::<SearchWords>());
+        let index = SearchIndex::new(env, entries, &synonyms);
+        rank(&index, &query.0, &[], &|_| 0)
+            .into_iter()
+            .filter_map(|at| entries.get(at))
+            .filter(|entry| {
+                let fresh = !seen.contains(&entry.command());
+                seen.push(entry.command());
+                fresh
+            })
+            .take(MAX_RESULTS)
+            .collect()
+    };
+    for entry in &listed {
+        let row = MenuItem::command(entry.command().clone()).label(entry.label().clone());
+        if entry.path().is_empty() {
+            row.show(ui)
+        } else {
+            let path: Vec<String> = entry.path().iter().map(|label| env.resolve(label).as_str().to_owned()).collect();
+            row.detail(path.join(separator)).show(ui)
+        };
+    }
+    if listed.is_empty() && !query.0.trim().is_empty() {
+        Text::new(words.bar_no_matches.as_str().to_owned()).shade(Shade::Muted).show(ui);
+    }
+    Divider::horizontal().show(ui);
+}
+
 impl Component for MenuBar<'_> {
     const ROLE: Role = Role::MENU_BAR;
     // Enter and Down open the focused title's menu; Space does not. Space is a canvas's momentary Hand, so it goes on
@@ -518,6 +576,11 @@ impl Component for MenuBar<'_> {
             return Vec2::ZERO;
         }
         let (widths, height, more) = self.widths(cx);
+        if self.collapsed {
+            let width = if self.titles.is_empty() { 0.0 } else { more };
+            self.natural = width;
+            return Vec2::new(width, height);
+        }
         self.natural = widths.iter().sum();
         let width = if cx.proposal == Proposal::Min { more } else { self.natural };
         Vec2::new(width, height)
@@ -533,7 +596,12 @@ impl Component for MenuBar<'_> {
         }
         let (widths, _, more) = self.widths(cx);
         self.natural = widths.iter().sum();
-        let fit = fit_titles(&widths, more, rect.width());
+        let fit = if self.collapsed {
+            self.natural = if self.titles.is_empty() { 0.0 } else { more };
+            TitleFit { shown: 0, overflow: !self.titles.is_empty() }
+        } else {
+            fit_titles(&widths, more, rect.width())
+        };
         let gap = Self::gap(cx);
         let mut flow = Flow::new(rect, cx.flow.is_rtl());
         for (at, width) in widths.iter().take(fit.shown).enumerate() {
@@ -563,12 +631,19 @@ impl Component for MenuBar<'_> {
         if opened.is_none() && !cx.is_focused() {
             focus::forget_bar_return(&cx.core.ctx);
         }
+
+        let mut state = cx.memory::<BarState>().clone();
         for key in keys {
             match key {
                 MenuKey::Letter(letter) => {
                     let held = |(_, mark): &TitleText| mark.is_some_and(|(held, _)| held == letter);
                     if let Some(at) = texts.iter().take(found.shown).position(held) {
                         Self::open_only(cx, &slots, found, Open::Title(at));
+                    } else if found.more
+                        && let Some(at) = texts.iter().position(held)
+                    {
+                        state.pending_submenu = Some(at);
+                        Self::open_only(cx, &slots, found, Open::More);
                     }
                 }
                 MenuKey::Focus => Self::focus_key(cx, &slots, found, opened),
@@ -584,7 +659,7 @@ impl Component for MenuBar<'_> {
         if opened.is_none() && cx.is_focused() && cx.intents().take(Intent::Cancel) {
             focus::give_back_bar(&cx.core.ctx);
         }
-        let mut state = cx.memory::<BarState>().clone();
+
         let hovered = slots.iter().find_map(|slot| cx.hover_pos(Self::slot_part(*slot)).map(|pos| (*slot, pos)));
         match hovered {
             Some((slot, pos)) => {
@@ -622,7 +697,14 @@ impl Component for MenuBar<'_> {
         let texts = self.texts(&cx.env);
         let help = self.help;
         // Only a pass that shows the Help menu needs its commands: the entries function runs here and nowhere else.
-        let help_entries = help.filter(|help| opened == Some(Open::Title(help.menu))).map(|help| (help.entries)());
+        let help_open = help.is_some_and(|help| opened == Some(Open::Title(help.menu)) || (help.menu >= found.shown && opened == Some(Open::More)));
+        let help_entries = help.filter(|_| help_open).map(|help| (help.entries)());
+        let more_just_opened = opened == Some(Open::More) && Self::popup(cx, Open::More, found).changed(cx);
+        let pending_submenu =
+            if opened == Some(Open::More) && !more_just_opened { std::mem::take(&mut cx.memory::<BarState>().pending_submenu) } else { None };
+        if more_just_opened && cx.memory::<BarState>().pending_submenu.is_some() {
+            cx.ctx.request_repaint();
+        }
         // The search starts empty each time the Help menu opens.
         let mut query = if help_entries.is_some() { cx.memory::<Query>().clone() } else { Query::default() };
         let mut stepped = None;
@@ -639,68 +721,20 @@ impl Component for MenuBar<'_> {
                     .show(ui, |ui, menu| match slot {
                         Open::Title(at) => {
                             if let (Some(_), Some(entries)) = (help.filter(|help| help.menu == *at), help_entries.as_deref()) {
-                                // The field sits in a padded frame: its edge lines up with the row labels and it keeps clear of the first row.
-                                // The field drives the menu: Up, Down, Home and End move its active row and Enter runs
-                                // it, or the first enabled match, while typing stays in the field.
-                                let drives = menu.resolved.id;
-                                let field = Stack::new()
-                                    .pad(Pad::Regular)
-                                    .fill_width()
-                                    .show(ui, |ui, _| {
-                                        TextField::search(words.bar_search.as_str().to_owned(), Bind::bound(&mut query.0))
-                                            .placeholder(words.bar_search.as_str().to_owned())
-                                            .drives(drives)
-                                            .show(ui)
-                                            .response
-                                    })
-                                    .inner;
-                                // Opening Help puts the key focus in its field, from the pass after the menu opened, once
-                                // the layer has recorded where focus returns to.
-                                if let Some(field) = field {
-                                    if field.has_focus() {
-                                        query.2 = true;
-                                    } else if !query.2 && query.1 > 0 {
-                                        focus::request(ui.ctx(), FocusTarget::Id(field.id));
-                                    }
-                                }
-                                query.1 = query.1.saturating_add(1);
-                                // The index is built only for a query, from the entries this pass collected.
-                                let mut seen: Vec<&CommandRef> = Vec::new();
-                                let listed: Vec<&HelpEntry> = if query.0.trim().is_empty() {
-                                    Vec::new()
-                                } else {
-                                    let synonyms = Synonyms::of(&cx.env.words::<SearchWords>());
-                                    let index = SearchIndex::new(&cx.env, entries, &synonyms);
-                                    rank(&index, &query.0, &[], &|_| 0)
-                                        .into_iter()
-                                        .filter_map(|at| entries.get(at))
-                                        .filter(|entry| {
-                                            let fresh = !seen.contains(&entry.command());
-                                            seen.push(entry.command());
-                                            fresh
-                                        })
-                                        .take(MAX_RESULTS)
-                                        .collect()
-                                };
-                                for entry in &listed {
-                                    let row = MenuItem::command(entry.command().clone()).label(entry.label().clone());
-                                    if entry.path().is_empty() {
-                                        row.show(ui)
-                                    } else {
-                                        let path: Vec<String> = entry.path().iter().map(|label| cx.env.resolve(label).as_str().to_owned()).collect();
-                                        row.detail(path.join(&separator)).show(ui)
-                                    };
-                                }
-                                if listed.is_empty() && !query.0.trim().is_empty() {
-                                    Text::new(words.bar_no_matches.as_str().to_owned()).shade(Shade::Muted).show(ui);
-                                }
-                                Divider::horizontal().show(ui);
+                                show_help_search(ui, &cx.env, menu.resolved.id, entries, &words, &separator, &mut query);
                             }
                             (titles[*at].body)(ui);
                         }
                         Open::More => {
-                            for title in titles.iter_mut().skip(found.shown) {
-                                super::popup::Menu::submenu_row(ui, title.label.clone(), |ui, _| (title.body)(ui));
+                            for (at, title) in titles.iter_mut().enumerate().skip(found.shown) {
+                                let mnemonic = texts[at].1.map(|(letter, _)| letter);
+                                let open_now = pending_submenu == Some(at);
+                                super::popup::Menu::submenu_row_open(ui, title.label.clone(), true, mnemonic, open_now, |ui, menu| {
+                                    if let (Some(_), Some(entries)) = (help.filter(|help| help.menu == at), help_entries.as_deref()) {
+                                        show_help_search(ui, &cx.env, menu.resolved.id, entries, &words, &separator, &mut query);
+                                    }
+                                    (title.body)(ui);
+                                });
                             }
                         }
                     })
